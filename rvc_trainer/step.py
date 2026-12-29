@@ -9,7 +9,7 @@ import torch
 METRICS = ("loss_g", "loss_d", "adv", "features", "mel", "kl", "norm_g", "norm_d", "skipped")
 # cudnn picks its kernels on the first normal steps, recording before that fails
 WARMUP_STEPS = 2
-SCALE_START, SCALE_MAX, SCALE_GROW_EVERY = 2.0**14, 2.0**16, 500
+SCALE_START, SCALE_MAX, SCALE_GROW_EVERY = 2.0**7, 2.0**16, 500
 
 
 class TrainStep:
@@ -47,6 +47,14 @@ class TrainStep:
                 return out.clone()
         self._seen += 1
         return self._run([t.to(self.device, non_blocking=True) for t in inputs])
+
+    def state_dict(self) -> dict:
+        return {k: [self.scales[k].item(), self.growth[k].item()] for k in "gd"}
+
+    def load_state_dict(self, state: dict) -> None:
+        for k in "gd":
+            self.scales[k].fill_(state[k][0] if self.scaled else 1.0)
+            self.growth[k].fill_(state[k][1])
 
     def _record(self, inputs, signature) -> None:
         static = [t.to(self.device).clone() for t in inputs]
