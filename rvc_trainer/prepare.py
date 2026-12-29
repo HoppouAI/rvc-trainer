@@ -147,11 +147,13 @@ def prepare(files: List[str], folder: str, rate: int, embedder_path: str, pitch_
                         block = soxr.resample(block, own, rate, quality="VHQ")
                     if len(block) > rate // 4:
                         block = level(sosfiltfilt(band, block)).astype(np.float32)
-                    found = pieces(block, rate)
+                    found, reached = pieces(block, rate), 0
                     for i, (a, b) in enumerate(found):
                         check_stop()
                         got = add(block[a:b], n)
-                        seconds += got
+                        if got:
+                            seconds += got - max(0, reached - a) / rate
+                            reached = b
                         missing += not got
                         done = heard + length * (i + 1) / len(found)
                         spent = time.perf_counter() - started

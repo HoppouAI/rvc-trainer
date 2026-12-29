@@ -51,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--ignore-min-memory", action="store_true", help="try even when the card has less than 6 GB")
     t.add_argument("--precision", default="auto", choices=("auto", "bf16", "fp16", "fp32"))
     t.add_argument("--fresh", action="store_true", help="ignore saved progress and start over")
+    t.add_argument("--zip", action="store_true", help="hand the voice and its index back as one zip")
     t.add_argument("--stop-file", help="training stops cleanly once this file exists (default: STOP in the work folder)")
     t.add_argument("--stdin-control", action="store_true", help="also stop when a line saying stop arrives on stdin")
     c = sub.add_parser("check", help="report cards, memory and missing downloads")
@@ -82,7 +83,7 @@ def _train(args, report: Reporter) -> None:
             name=args.name, inputs=args.inputs, work=work, models=args.models, pretrained=args.pretrained, pretrained_folder=args.pretrained_folder,
             rate=args.rate, preset=args.preset, steps=args.steps, batch_size=max(1, args.batch_size), lr_scale=args.lr_scale, seed=args.seed,
             eval_every=max(1, args.eval_every), patience=args.patience, early_stop=not args.no_early_stop, precision=args.precision, gpu=args.gpu,
-            ignore_minimum=args.ignore_min_memory, fresh=args.fresh,
+            ignore_minimum=args.ignore_min_memory, fresh=args.fresh, zipped=args.zip,
         )
         report.emit("result", **Trainer(settings, report, control).run())
     finally:

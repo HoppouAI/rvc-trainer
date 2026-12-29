@@ -10,6 +10,7 @@ import os
 import re
 import time
 from typing import List, Optional
+import zipfile
 
 import numpy as np
 
@@ -54,6 +55,7 @@ class Settings:
     gpu: Optional[int] = None
     ignore_minimum: bool = False
     fresh: bool = False
+    zipped: bool = False
 
     def __post_init__(self):
         if self.preset not in PRESETS:
@@ -323,6 +325,18 @@ class Trainer:
             skipped_steps=m["skipped"], memory={"used_mb": torch.cuda.memory_reserved() // MB, "card_free_mb": free // MB, "card_total_mb": total // MB},
         )
 
+    @staticmethod
+    def _pack(*files: str) -> str:
+        """Puts the voice and its index into one zip, apps that take a single file want it like that."""
+        path = os.path.splitext(files[0])[0] + ".zip"
+        with zipfile.ZipFile(path + ".part", "w", zipfile.ZIP_STORED) as z:
+            for name in files:
+                z.write(name, os.path.basename(name))
+        os.replace(path + ".part", path)
+        for name in files:
+            os.remove(name)
+        return path
+
     def _finish(self, status: str, reason: str) -> dict:
         from rvc_trainer.export import save_voice, voice_file
         from rvc_trainer.index_file import write_index
@@ -337,6 +351,8 @@ class Trainer:
             save_voice(pth, voice_file(weights, self.base.rate, self.s.name, step, -(-step // self.batches.per_epoch), self.dataset["seconds"]))
             index = os.path.splitext(pth)[0] + ".index"
             write_index(index, self.pack.content(self.train_rows + self.held), self.device, self.s.seed)
+            if self.s.zipped:
+                pth, index = self._pack(pth, index), None
             result.update(voice_pth=pth, voice_index=index, voice_step=step)
             self.report.progress("finish", 1, 1)
         result.update(

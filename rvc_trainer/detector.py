@@ -58,7 +58,8 @@ class Detector:
             elif step - self.gain_step >= patience:
                 stop = "no_longer_improving"
         return {"score": score, "raw_score": float(np.mean(scores)), "keep": keep, "kept_step": self.kept_step, "best_score": self.best_score,
-                "best_step": self.best_step, "verdict": verdict, "memorizing": self.memory, "steps_without_gain": int(step) - self.gain_step, "stop": stop}
+                "best_step": self.best_step, "verdict": verdict, "memorizing": self.memory, "steps_without_gain": int(step) - self.gain_step,
+                "patience": int(patience), "stop": stop}
 
     def state_dict(self) -> dict:
         return dict(self.__dict__)
