@@ -3,7 +3,7 @@
 Trains RVC v2 voices, fast. Give it recordings of one person and you get a `.pth` and an `.index` that open in RVC, Applio and [Runo](https://github.com/HoppouAI/Runo).
 
 - One command from raw recordings to a finished voice.
-- About 125 ms a step on an RTX 3080 with 8 clips a step. Applio takes 275 ms on the same card with the same settings.
+- About 125 ms a step on an RTX 3080 with 8 clips a step. Applio takes 275 ms on the same card with the same settings. A Tesla V100 takes about 143 ms.
 - Stops by itself when the voice is not getting better, or when it starts to memorize your recordings.
 - Picks the sample rate for you by listening to how high your recordings really go.
 - Can be stopped at any time and goes on where it left off.
@@ -15,9 +15,10 @@ Only train a voice when the person it belongs to is okay with it.
 
 ## Install
 
-You need an NVIDIA card with 6 GB of memory or more, a current driver and [uv](https://docs.astral.sh/uv/). Windows or Linux. So far it has only been run on Windows with an RTX 3080.
+You need an NVIDIA card with 6 GB of memory or more, a current driver and [uv](https://docs.astral.sh/uv/). Windows or Linux. Tested on an RTX 3080 on Windows and a Tesla V100 on Linux.
 
 ```
+git clone https://github.com/HoppouAI/rvc-trainer
 cd rvc-trainer
 uv sync --extra cu130
 ```
@@ -26,9 +27,15 @@ Use `cu126` instead for cards older than the RTX 20 series and for the Tesla V10
 
 ## Pretrained models
 
-Every voice starts from a pretrained model, stored as one `.gguf` with both networks in it. Put them into one folder and pass it with `--pretrained-folder`. `rvc-trainer pretrained` lists what is there.
+Every voice starts from a pretrained model, stored as one `.gguf` with both networks in it. Original, TITAN Medium and Ov2Super are ready to download from [Runo-Models](https://huggingface.co/HoppouAI/Runo-Models/tree/main/rvc):
 
-To turn a `G` and `D` pair into one:
+```
+hf download HoppouAI/Runo-Models --include "rvc/rvc-base-original-*" --local-dir models
+```
+
+Put the ones you want into one folder and pass it with `--pretrained-folder`. `rvc-trainer pretrained` lists what is there.
+
+To turn a `G` and `D` pair of your own into one:
 
 ```
 uv run --no-sync python scripts/make_base.py G.pth D.pth rvc-base-mine-40k.gguf --rate 40000 --key mine --name "My model" --author "Me" --license mit --source https://example.com
