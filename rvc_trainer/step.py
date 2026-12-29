@@ -48,9 +48,14 @@ class TrainStep:
                 graph.replay()
                 return out.clone()
         self._seen += 1
-        # every length would be tuned on its own, so only the step with its fixed shapes gets it
-        with torch.backends.cudnn.flags(enabled=True, benchmark=True, deterministic=False, allow_tf32=True):
+        with self._tuned():
             return self._run([t.to(self.device, non_blocking=True) for t in inputs])
+
+    def _tuned(self):
+        """Lets cudnn try its ways to do each convolution, only here because every other length would be tuned on its own."""
+        # before the RTX 30 series the winners take gigabytes more memory for a few ms
+        tune = self.cuda and torch.cuda.get_device_capability(self.device)[0] >= 8
+        return torch.backends.cudnn.flags(enabled=True, benchmark=tune, deterministic=False, allow_tf32=True)
 
     def state_dict(self) -> dict:
         return {k: [self.scales[k].item(), self.growth[k].item()] for k in "gd"}
@@ -65,7 +70,7 @@ class TrainStep:
         self._clear_grads()
         graph = torch.cuda.CUDAGraph()
         try:
-            with torch.backends.cudnn.flags(enabled=True, benchmark=True, deterministic=False, allow_tf32=True), torch.cuda.graph(graph):
+            with self._tuned(), torch.cuda.graph(graph):
                 out = self._run(static, recording=True)
         except torch.OutOfMemoryError:
             raise
