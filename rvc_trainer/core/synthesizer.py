@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from rvc_trainer.core.fused import Bend, Hop
 from rvc_trainer.core.layers import SLOPE, Conv, NormedConv, NormedUpsample, WaveNet
 
 WINDOW = 10
@@ -158,6 +159,12 @@ class ResBlock(nn.Module):
         self.convs2 = nn.ModuleList([NormedConv(size, size, kernel, padding=kernel // 2) for _ in dilations])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.convs1[0].quick:
+            bent = F.leaky_relu(x, SLOPE)
+            for a, b in zip(self.convs1, self.convs2):
+                (k, *one), (_, *two) = a.quick, b.quick
+                x, bent = Hop.apply(x, b.raw(Bend.apply(a.raw(bent), *one, k)), *two, k)
+            return x
         for a, b in zip(self.convs1, self.convs2):
             x = x + b(F.leaky_relu(a(F.leaky_relu(x, SLOPE)), SLOPE))
         return x

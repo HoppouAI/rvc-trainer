@@ -95,8 +95,6 @@ class Trainer:
                 raise TrainerError("gpu_busy", text)
             report.warn("gpu_busy", text)
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-        # its tuning grabs gigabytes for a moment at the start
-        torch.backends.cudnn.benchmark = False
         # windows quietly spills into normal memory instead of failing, this makes it fail so the batch gets smaller
         torch.cuda.set_per_process_memory_fraction(max(0.1, min(1.0, (free - SPARE_MB) / self.card["total_mb"])))
         report.emit("start", name=s.name, preset=s.preset, steps=s.steps, batch_size=s.batch_size, precision=self.precision, card=self.card,
@@ -155,6 +153,7 @@ class Trainer:
 
     def _setup(self) -> None:
         from rvc_trainer.bases import load
+        from rvc_trainer.core.bank import Bank
         from rvc_trainer.core.spectral import Spectral
         from rvc_trainer.core.synthesizer import RATES
         from rvc_trainer.data import Pack
@@ -174,9 +173,10 @@ class Trainer:
         _, self.net_g, self.net_d = load(self.base.path)
         self.net_g, self.net_d = self.net_g.to(self.device), self.net_d.to(self.device)
         self.ema_g = copy.deepcopy(self.net_g).requires_grad_(False)
+        self.bank_g, self.bank_e, self.bank_d = (Bank(n) for n in (self.net_g, self.ema_g, self.net_d))
         lr = 1e-4 * s.lr_scale
         self.optim_g, self.optim_d = (
-            torch.optim.AdamW(n.parameters(), lr, betas=(0.8, 0.99), eps=1e-9, fused=True) for n in (self.net_g, self.net_d)
+            torch.optim.AdamW(b.leaves, lr, betas=(0.8, 0.99), eps=1e-9, fused=True) for b in (self.bank_g, self.bank_d)
         )
         self._make_batches(s.batch_size)
         self._make_step()
@@ -197,15 +197,15 @@ class Trainer:
     def _make_step(self) -> None:
         from rvc_trainer.step import TrainStep
 
-        self.stepper = TrainStep(self.net_g, self.ema_g, self.net_d, self.optim_g, self.optim_d, self.spectral, self.precision, self.device, note=self.report.note)
+        self.stepper = TrainStep(self.net_g, self.net_d, self.bank_g, self.bank_e, self.bank_d, self.optim_g, self.optim_d, self.spectral, self.precision, self.device, note=self.report.note)
 
     def _judge(self, loss: Optional[float]) -> dict:
         from rvc_trainer.signals import listen, memorizing
 
         extra = {}
         if self.held:
-            held = listen(self.ema_g, self.net_d, self.spectral, self.held_clips)
-            seen = listen(self.ema_g, self.net_d, self.spectral, self.seen_clips)
+            held = listen(self.ema_g, self.net_d, self.spectral, self.held_clips, self.precision == "fp16")
+            seen = listen(self.ema_g, self.net_d, self.spectral, self.seen_clips, self.precision == "fp16", self.precision == "fp16")
             result = self.detector.add(self.step, held["mel"], memorizing(seen, held))
             extra["seen_score"] = float(np.mean(seen["mel"]))
         elif loss is None:
@@ -227,7 +227,8 @@ class Trainer:
     def _save(self) -> None:
         state = {"key": self._resume_key(), "step": self.step, "best": self.best, "last_eval": self.last_eval, "detector": self.detector.state_dict(),
                  "scaler": self.stepper.state_dict(), "rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state(),
-                 **{k: getattr(self, k).state_dict() for k in ("net_g", "ema_g", "net_d", "optim_g", "optim_d")}}
+                 **{k: getattr(self, k).state_dict() for k in ("net_g", "ema_g", "net_d")},
+                 "optim_g": self.bank_g.optimizer_state(self.optim_g), "optim_d": self.bank_d.optimizer_state(self.optim_d)}
         # written aside and swapped in, a crash while saving cannot ruin the old one
         torch.save(state, self.checkpoint + ".tmp")
         os.replace(self.checkpoint + ".tmp", self.checkpoint)
@@ -245,8 +246,10 @@ class Trainer:
         if state["key"] != self._resume_key():
             self.report.warn("settings_changed", "The recordings or settings changed since the last run, starting over.")
             return
-        for k in ("net_g", "ema_g", "net_d", "optim_g", "optim_d"):
+        for k in ("net_g", "ema_g", "net_d"):
             getattr(self, k).load_state_dict(state[k])
+        self.bank_g.load_optimizer_state(self.optim_g, state["optim_g"])
+        self.bank_d.load_optimizer_state(self.optim_d, state["optim_d"])
         self.stepper.load_state_dict(state["scaler"])
         self.detector.load_state_dict(state["detector"])
         self.step, self.best, self.last_eval = state["step"], state["best"], state["last_eval"]

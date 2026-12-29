@@ -6,6 +6,8 @@ from typing import Callable, List, Sequence
 
 import torch
 
+from rvc_trainer.core.fused import kernels
+
 METRICS = ("loss_g", "loss_d", "adv", "features", "mel", "kl", "norm_g", "norm_d", "skipped")
 # cudnn picks its kernels on the first normal steps, recording before that fails
 WARMUP_STEPS = 2
@@ -15,17 +17,17 @@ SCALE_START, SCALE_MAX, SCALE_GROW_EVERY = 2.0**7, 2.0**16, 500
 class TrainStep:
     """Updates both networks and the running average, returns ``METRICS`` as one tensor still on the card."""
 
-    def __init__(self, net_g, ema_g, net_d, optim_g, optim_d, spectral, precision: str, device: str,
-                 use_graph: bool = True, shared: bool = True, note: Callable[[str], None] = print):
-        self.net_g, self.ema_g, self.net_d = net_g, ema_g, net_d
+    def __init__(self, net_g, net_d, bank_g, bank_e, bank_d, optim_g, optim_d, spectral, precision: str, device: str,
+                 use_graph: bool = True, quick: bool = True, note: Callable[[str], None] = print):
+        self.net_g, self.net_d, self.bank_g, self.bank_d = net_g, net_d, bank_g, bank_d
         self.optim_g, self.optim_d, self.spectral = optim_g, optim_d, spectral
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         self.dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision)
         self.scaled = precision == "fp16"
-        self.use_graph, self.shared, self.note = bool(use_graph) and self.cuda, shared, note
-        self.g_params, self.d_params = list(net_g.parameters()), list(net_d.parameters())
-        self.ema_params = list(ema_g.parameters()) if ema_g is not None else []
+        self.use_graph, self.note = bool(use_graph) and self.cuda, note
+        self.quick = kernels(self.device.index or 0) if precision == "fp16" and self.cuda and quick else None
+        self.ema_params = [p.data for p in bank_e.leaves]
         # one loss scale per network, the discriminator overflows on its own schedule
         self.scales = {k: torch.tensor(SCALE_START if self.scaled else 1.0, device=self.device) for k in "gd"}
         self.growth = {k: torch.zeros((), dtype=torch.int32, device=self.device) for k in "gd"}
@@ -46,7 +48,9 @@ class TrainStep:
                 graph.replay()
                 return out.clone()
         self._seen += 1
-        return self._run([t.to(self.device, non_blocking=True) for t in inputs])
+        # every length would be tuned on its own, so only the step with its fixed shapes gets it
+        with torch.backends.cudnn.flags(enabled=True, benchmark=True, deterministic=False, allow_tf32=True):
+            return self._run([t.to(self.device, non_blocking=True) for t in inputs])
 
     def state_dict(self) -> dict:
         return {k: [self.scales[k].item(), self.growth[k].item()] for k in "gd"}
@@ -61,7 +65,7 @@ class TrainStep:
         self._clear_grads()
         graph = torch.cuda.CUDAGraph()
         try:
-            with torch.cuda.graph(graph):
+            with torch.backends.cudnn.flags(enabled=True, benchmark=True, deterministic=False, allow_tf32=True), torch.cuda.graph(graph):
                 out = self._run(static, recording=True)
         except torch.OutOfMemoryError:
             raise
@@ -83,17 +87,18 @@ class TrainStep:
     def _update(self, key: str, optim, params: List[torch.Tensor], lr: torch.Tensor):
         """Unscales and steps, a step with broken gradients is skipped without asking the card about it."""
         grads = [p.grad for p in params if p.grad is not None]
-        bad = torch.zeros((), device=self.device)
-        torch._amp_foreach_non_finite_check_and_unscale_(grads, bad, self.scales[key].reciprocal())
-        norm = torch.nn.utils.get_total_norm(grads)
+        # one broken value makes the whole norm broken, the optimizer takes the scale out itself
+        norm = torch.nn.utils.get_total_norm(grads) / self.scales[key]
+        bad = (~norm.isfinite()).float()
         group = optim.param_groups[0]
         saved = group["lr"], group["capturable"]
         try:
             group["lr"], group["capturable"], optim.found_inf = lr, True, bad
+            optim.grad_scale = self.scales[key]
             optim.step()
         finally:
             group["lr"], group["capturable"] = saved
-            del optim.found_inf
+            del optim.found_inf, optim.grad_scale
         if self.scaled:
             torch._amp_update_scale_(self.scales[key], self.growth[key], bad, 2.0, 0.5, SCALE_GROW_EVERY)
             self.scales[key].clamp_(1.0, SCALE_MAX)
@@ -108,38 +113,59 @@ class TrainStep:
         at = pad + starts[:, None] * hop + torch.arange(net.segment * hop, device=wave.device)
         real = wave.gather(1, at)
         with self._amp(recording):
+            self.bank_g.spread(self.quick)
             made, (z_p, logs_q, m_p, logs_p) = net(phone, pitch, f0, (spec[:, :, None] * mask).contiguous(memory_format=torch.channels_last), mask, starts, sid)
+            self.bank_g.clear()
         m_p, logs_p = m_p.float(), logs_p.float()
         kl = logs_p - logs_q - 0.5 + 0.5 * (z_p.float() - m_p).square() * torch.exp(-2.0 * logs_p)
         kl = (kl * mask).sum() / mask.sum()
 
-        # the losses run against a detached copy, every piece frees its memory before the next one starts
+        # the losses run against a detached copy, every judge frees its memory before the next one starts
         y = made.detach().float().requires_grad_(True)
+        half = y.shape[0]
         loss_d = adv = feat = torch.zeros((), device=wave.device)
+        with self._amp(recording):
+            self.bank_d.spread(self.quick)
+        blocks, grads = [], []
         for disc in self.net_d.discriminators:
-            params = list(disc.parameters())
+            layers = [*disc.convs, disc.conv_post]
+            own = []
+            for m in layers:
+                # the kernels look after the bias of every layer but the last
+                for name in ("ready_weight",) if m.quick and m is not disc.conv_post else ("ready_weight", "ready_bias"):
+                    blocks.append(getattr(m, name))
+                    own.append(blocks[-1].detach().requires_grad_(True))
+                    setattr(m, name, own[-1])
+            folded = disc.fold(y)
             with self._amp(recording):
-                weights = disc.weights()
-                fake, seen = disc(y, weights), disc(real, weights)
-            part = (1.0 - seen[-1].float()).square().mean() + fake[-1].float().square().mean()
-            torch.autograd.backward(part * self.scales["d"], inputs=params, retain_graph=True)
-            loss_d = loss_d + part.detach()
-            gen = (1.0 - fake[-1].float()).square().mean()
-            same = 2.0 * sum((a.detach() - b).abs().float().mean() for a, b in zip(seen, fake))
-            torch.autograd.backward((gen + same) * self.scales["g"], inputs=[y])
-            adv, feat = adv + gen.detach(), feat + same.detach()
-        norm_d, bad_d = self._update("d", self.optim_d, self.d_params, scal[1])
+                heard = torch.cat([folded.detach(), disc.fold(real)]).to(own[0].dtype)
+                maps = disc.maps(heard)
+            said = maps[-1].float()
+            part = (1.0 - said[half:]).square().mean() + said[:half].square().mean()
+            grads += torch.autograd.grad(part * self.scales["d"], own)
+            pull, fooled, off = disc.pull(heard, maps, half, self.scales["g"])
+            folded.backward(pull.to(folded.dtype))
+            loss_d, adv, feat = loss_d + part.detach(), adv + fooled, feat + off
+            del maps, heard, said, part
+        self.bank_d.clear()
+        torch.autograd.backward(blocks, grads)
+        norm_d, bad_d = self._update("d", self.optim_d, self.bank_d.leaves, scal[1])
 
         with torch.no_grad():
             goal = self.spectral.mel(real)
         mel = 45.0 * (goal - self.spectral.mel(y)).abs().mean()
         torch.autograd.backward(mel * self.scales["g"], inputs=[y])
         torch.autograd.backward([made, kl * self.scales["g"]], [y.grad.to(made.dtype), None])
-        norm_g, bad_g = self._update("g", self.optim_g, self.g_params, scal[0])
+        norm_g, bad_g = self._update("g", self.optim_g, self.bank_g.leaves, scal[0])
         if self.ema_params:
             with torch.no_grad():
-                gap = torch._foreach_sub(self.g_params, self.ema_params)
+                pairs = list(zip(self.ema_params, self.bank_g.leaves))
+                big = [p for p in pairs if self.quick and p[0].numel() > 1 << 18]
+                for slow, now in big:
+                    self.quick.follow(slow, now, scal[2])
+                slow, now = zip(*(p for p in pairs if not self.quick or p[0].numel() <= 1 << 18))
+                gap = torch._foreach_sub(now, slow)
                 torch._foreach_mul_(gap, scal[2])
-                torch._foreach_add_(self.ema_params, gap)
+                torch._foreach_add_(slow, gap)
         values = (adv + feat + mel + kl, loss_d, adv, feat, mel, kl, norm_g, norm_d, torch.maximum(bad_g, bad_d))
         return torch.stack([v.detach().float() for v in values])

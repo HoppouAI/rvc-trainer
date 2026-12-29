@@ -3,7 +3,7 @@
 Trains RVC v2 voices, fast. Give it recordings of one person and you get a `.pth` and an `.index` that open in RVC, Applio and [Runo](https://github.com/HoppouAI/Runo).
 
 - One command from raw recordings to a finished voice.
-- About 125 ms a step on an RTX 3080 with 8 clips a step. Applio takes 275 ms on the same card with the same settings. A Tesla V100 takes about 143 ms.
+- About 90 ms a step on an RTX 3080 with 8 clips a step at 40k. Applio takes 275 ms on the same card with the same settings. A Tesla V100 takes about 143 ms.
 - Stops by itself when the voice is not getting better, or when it starts to memorize your recordings.
 - Picks the sample rate for you by listening to how high your recordings really go.
 - Can be stopped at any time and goes on where it left off.

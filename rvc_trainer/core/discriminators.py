@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from rvc_trainer.core.fused import Bend, packed
 from rvc_trainer.core.layers import SLOPE, NormedConv
 
 
@@ -20,13 +21,47 @@ class Judge(nn.Module):
         return [conv.weight() for conv in (*self.convs, self.conv_post)]
 
     def forward(self, x: torch.Tensor, weights: List[torch.Tensor]) -> List[torch.Tensor]:
-        maps = []
-        x = self.fold(x)
+        return self.maps(self.fold(x), weights)
+
+    def maps(self, x: torch.Tensor, weights: Optional[List[torch.Tensor]] = None) -> List[torch.Tensor]:
+        """What every layer makes of already folded sound."""
+        maps, weights = [], weights or [None] * (len(self.convs) + 1)
         for conv, weight in zip(self.convs, weights):
-            x = F.leaky_relu(conv(x, weight), SLOPE)
+            if conv.quick:
+                k, *bias = conv.quick
+                x = Bend.apply(conv.raw(x), *bias, k)
+            else:
+                x = F.leaky_relu(conv(x, weight), SLOPE)
             maps.append(x)
         maps.append(self.conv_post(x, weights[-1]))
         return maps
+
+    @torch.no_grad()
+    def pull(self, heard: torch.Tensor, maps: List[torch.Tensor], half: int, scale: torch.Tensor):
+        """Works back to the made sound, the first ``half`` of the batch, without touching the real one. Also says how well it passed and how far its maps are off."""
+        convs = [*self.convs, self.conv_post]
+        off = torch.zeros((), device=heard.device)
+        grad = fooled = None
+        for i in reversed(range(len(convs))):
+            made, real = maps[i][:half].detach(), maps[i][half:].detach()
+            one = 2.0 / made.numel()
+            if grad is None:
+                miss = made.float() - 1.0
+                fooled = miss.square().mean()
+                grad = (miss * (one * scale)).to(made.dtype)
+            bent = i < len(convs) - 1
+            if convs[i].quick:
+                out = torch.empty_like(made)
+                convs[i].quick[0].run("pull", made, packed(grad), made, real, scale, off, out, one, int(bent))
+                grad = out
+            else:
+                gap = made - real
+                off = off + torch.linalg.vector_norm(gap, 1, dtype=torch.float32) * one
+                grad = torch.addcmul(grad, gap.sign_(), (one * scale).to(made.dtype))
+                if bent:
+                    grad = torch.ops.aten.leaky_relu_backward(grad, made, SLOPE, True)
+            grad = convs[i].back(grad, maps[i - 1][:half].detach() if i else heard[:half])
+        return grad, fooled, off
 
 
 class ScaleJudge(Judge):

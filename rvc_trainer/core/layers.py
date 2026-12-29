@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-SLOPE = 0.1
+from rvc_trainer.core.fused import CHUNK, SLOPE, Gate, Merge, packed
 
 
 def ready(weight: torch.Tensor) -> torch.Tensor:
@@ -19,7 +19,17 @@ def ready(weight: torch.Tensor) -> torch.Tensor:
     return weight.to(dtype=dtype, memory_format=torch.channels_last)
 
 
-class Conv(nn.Module):
+class Layer(nn.Module):
+    # filled by a bank while it hands out weights
+    ready_weight = ready_bias = None
+    # the kernels, the bias in full precision and where its gradient goes, only while training in half precision
+    quick = None
+
+    def _bias(self):
+        return self.bias if self.ready_bias is None else self.ready_bias
+
+
+class Conv(Layer):
     def __init__(self, inp: int, out: int, kernel: int, stride: int = 1, padding: int = 0, dilation: int = 1, bias: bool = True):
         super().__init__()
         self.args = ((1, stride), (0, padding), (1, dilation))
@@ -28,10 +38,10 @@ class Conv(nn.Module):
         nn.init.kaiming_uniform_(self.weight, a=5**0.5)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(x, ready(self.weight), self.bias, *self.args)
+        return F.conv2d(x, ready(self.weight) if self.ready_weight is None else self.ready_weight, self._bias(), *self.args)
 
 
-class NormedConv(nn.Module):
+class NormedConv(Layer):
     """``flat`` weights are stored as (out, in, kernel), the others keep the (out, in, kernel, 1) of a 2d conv."""
 
     def __init__(self, inp: int, out: int, kernel: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, flat: bool = True):
@@ -43,13 +53,21 @@ class NormedConv(nn.Module):
         self.bias = nn.Parameter(torch.zeros(out))
 
     def weight(self) -> torch.Tensor:
-        return ready(torch._weight_norm(self.weight_v, self.weight_g, 0))
+        return ready(torch._weight_norm(self.weight_v, self.weight_g, 0)) if self.ready_weight is None else self.ready_weight
 
     def forward(self, x: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
-        return F.conv2d(x, self.weight() if weight is None else weight, self.bias, *self.args)
+        return F.conv2d(x, self.weight() if weight is None else weight, self._bias(), *self.args)
 
 
-class NormedUpsample(nn.Module):
+    def raw(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(x, self.ready_weight, None, *self.args)
+
+    def back(self, grad: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Gradient for the input only."""
+        return torch.ops.aten.convolution_backward(grad, x, self.ready_weight.detach(), None, *self.args[:3], False, (0, 0), self.args[3], (True, False, False))[0]
+
+
+class NormedUpsample(Layer):
     def __init__(self, inp: int, out: int, kernel: int, stride: int, padding: int):
         super().__init__()
         self.args = ((1, stride), (0, padding))
@@ -59,7 +77,8 @@ class NormedUpsample(nn.Module):
         self.bias = nn.Parameter(torch.zeros(out))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.conv_transpose2d(x, ready(torch._weight_norm(self.weight_v, self.weight_g, 0)), self.bias, *self.args)
+        weight = ready(torch._weight_norm(self.weight_v, self.weight_g, 0)) if self.ready_weight is None else self.ready_weight
+        return F.conv_transpose2d(x, weight, self._bias(), *self.args)
 
 
 class WaveNet(nn.Module):
@@ -75,6 +94,15 @@ class WaveNet(nn.Module):
     def forward(self, x: torch.Tensor, mask: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
         conds = self.cond_layer(g).split(2 * self.hidden, 1)
         total = None
+        if self.cond_layer.quick and x.shape[-1] <= 8 * CHUNK:
+            x, last = packed(x.float()), len(self.in_layers) - 1
+            slim = x.to(conds[0].dtype)
+            for i, (conv, res_skip, cond) in enumerate(zip(self.in_layers, self.res_skip_layers, conds)):
+                (k, *one), (_, *two) = conv.quick, res_skip.quick
+                gated = Gate.apply(conv.raw(slim), cond, *one, k)[1]
+                if i == last:
+                    return (total + res_skip(gated)) * mask
+                x, slim, total = Merge.apply(x, res_skip.raw(gated), total, mask, *two, k)
         for conv, res_skip, cond in zip(self.in_layers, self.res_skip_layers, conds):
             a, b = (conv(x) + cond).chunk(2, 1)
             out = res_skip(torch.tanh(a) * torch.sigmoid(b))
