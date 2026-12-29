@@ -29,7 +29,7 @@ NEEDS_FREE_MB = 3800
 # left alone for the desktop and for what cuda takes outside of torch
 SPARE_MB = 900
 LOG_EVERY = 20
-SAVE_EVERY_SEC = 120.0
+SAVE_EVERY_SEC = 300.0
 MIN_STEPS = 600
 
 
